@@ -11,15 +11,20 @@
     "chat": "tsx src/cli/chat.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "voice": "tsx src/cli/voice.ts",
+    "trace": "tsx src/cli/trace.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
     "@google/genai": "^3.7.0",
+    "groq-sdk": "^1.6.0",
+    "ws": "^8.23.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/ws": "^8.18.2",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

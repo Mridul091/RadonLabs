@@ -2,7 +2,8 @@
 import { createInterface } from "node:readline";
 import { Receptionist } from "../agent/receptionist.js";
 import { createSession } from "../agent/session.js";
-import { redactForLog } from "../agent/transcript.js";
+import { saveTrace } from "../agent/trace-file.js";
+import { recordEvent, redactForLog } from "../agent/transcript.js";
 import { loadConfig } from "../config.js";
 import { createRepository } from "../data/repository.js";
 import { createProvider, LLMError } from "../llm/index.js";
@@ -16,6 +17,21 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const provider = createProvider(config);
   const session = createSession("text", process.env.CALLER_PHONE);
+  recordEvent(session, "call_start", { channel: "text", llm: `${config.llmProvider}:${config.llmModel}` });
+  let saved = false;
+  const save = async (): Promise<void> => {
+    if (saved) return;
+    saved = true;
+    try {
+      console.log(`Trace: ${await saveTrace(session)}`);
+    } catch {
+      console.error("Could not save the trace.");
+    }
+  };
+  process.once("SIGINT", () => {
+    session.outcome ??= "abandoned";
+    void save().finally(() => process.exit(130));
+  });
   const receptionist = new Receptionist({
     provider,
     repo: createRepository(),
@@ -30,11 +46,13 @@ async function main(): Promise<void> {
   });
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
+  // Start listening before the greeting: piped input can end while it is generated, and a late listener misses the close.
+  const lines = rl[Symbol.asyncIterator]();
   try {
     console.log(`\nAgent: ${await receptionist.start(session)}`);
     // Async line iteration (not rl.question) so the loop also ends cleanly when stdin closes (piped input).
     process.stdout.write("\nYou: ");
-    for await (const raw of rl) {
+    for await (const raw of lines) {
       const line = raw.trim();
       if (line === "/quit") break;
       if (line) {
@@ -58,6 +76,7 @@ async function main(): Promise<void> {
   console.log(`Verified:        ${session.verifiedHolderId ? "yes" : "no"}`);
   console.log("\n--- Transcript (redacted) ---");
   for (const t of session.transcript) console.log(`[${t.role}] ${t.text}`);
+  await save();
 }
 
 main().catch((e) => {

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Harborline receptionist</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  button { font-size: 1rem; padding: .5rem 1rem; margin-right: .5rem; }
+  #log { border: 1px solid #ccc; border-radius: 6px; min-height: 12rem; padding: .5rem; margin-top: 1rem; }
+  #log p { margin: .3rem 0; }
+  .caller { color: #064; }
+  .agent { color: #036; }
+  .interim { opacity: .6; }
+</style>
+</head>
+<body>
+<h1>Harborline receptionist</h1>
+<p>Use headphones so the agent doesn't hear itself.</p>
+<button id="start" type="button">Start call</button>
+<button id="stop" type="button" disabled>Hang up</button>
+<p id="status" role="status">Ready</p>
+<div id="log" aria-live="polite" aria-label="Call captions"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const startBtn = $("start"), stopBtn = $("stop"), statusEl = $("status"), logEl = $("log");
+let ws, ctx, stream, sources = new Set(), nextTime = 0, interimEl = null, active = false;
+
+function setStatus(t) { statusEl.textContent = t; }
+
+function addCaption(role, text, final) {
+  if (role === "caller" && interimEl) { interimEl.remove(); interimEl = null; }
+  const p = document.createElement("p");
+  p.className = role + (final ? "" : " interim");
+  p.textContent = (role === "caller" ? "You: " : "Agent: ") + text;
+  logEl.appendChild(p);
+  if (role === "caller" && !final) interimEl = p;
+  p.scrollIntoView({ block: "nearest" });
+}
+
+function clearPlayback() {
+  for (const s of sources) { try { s.stop(); } catch {} }
+  sources.clear();
+  nextTime = 0;
+}
+
+function play(buf) {
+  if (!ctx || buf.byteLength < 2) return;
+  const i16 = new Int16Array(buf, 0, buf.byteLength >> 1);
+  const f32 = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+  const ab = ctx.createBuffer(1, f32.length, 24000);
+  ab.copyToChannel(f32, 0);
+  const src = ctx.createBufferSource();
+  src.buffer = ab;
+  src.connect(ctx.destination);
+  src.onended = () => sources.delete(src);
+  nextTime = Math.max(nextTime, ctx.currentTime + 0.02);
+  src.start(nextTime);
+  nextTime += ab.duration;
+  sources.add(src);
+}
+
+function cleanup(message) {
+  active = false;
+  clearPlayback();
+  if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  if (ctx) { ctx.close().catch(() => {}); ctx = null; }
+  if (ws && ws.readyState <= 1) ws.close();
+  ws = null;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  if (message) setStatus(message);
+}
+
+startBtn.onclick = async () => {
+  startBtn.disabled = true;
+  logEl.textContent = "";
+  setStatus("Requesting microphone...");
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch {
+    cleanup("Microphone access was denied or unavailable.");
+    return;
+  }
+  try {
+    ctx = new AudioContext();
+    await ctx.resume(); // Safari can leave it suspended after the getUserMedia await
+    await ctx.audioWorklet.addModule("/mic-worklet.js");
+    const node = new AudioWorkletNode(ctx, "mic-processor");
+    ctx.createMediaStreamSource(stream).connect(node);
+    ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/call");
+    ws.binaryType = "arraybuffer";
+    const socket = ws;
+    node.port.onmessage = (e) => { if (socket.readyState === 1) socket.send(e.data); };
+    socket.onopen = () => { active = true; stopBtn.disabled = false; setStatus("Call in progress"); };
+    socket.onmessage = (e) => {
+      if (typeof e.data !== "string") { play(e.data); return; }
+      let m;
+      try { m = JSON.parse(e.data); } catch { return; }
+      if (m.type === "caption") addCaption(m.role, m.text, m.final);
+      else if (m.type === "clear") clearPlayback();
+      else if (m.type === "ended") {
+        // Stop the mic now, but let the queued goodbye play out before closing audio and the socket.
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        active = false;
+        setStatus("Call ended");
+        const left = ctx ? Math.max(0, nextTime - ctx.currentTime) : 0;
+        ws = null; // onclose/onerror of this socket no longer tear down playback
+        setTimeout(() => { socket.close(); cleanup("Call ended"); }, left * 1000 + 300);
+      }
+    };
+    socket.onerror = () => { if (socket === ws) cleanup("Connection error."); };
+    socket.onclose = () => { if (socket === ws) cleanup(active ? "Connection lost." : statusEl.textContent); };
+  } catch {
+    cleanup("Could not start the call.");
+  }
+};
+
+stopBtn.onclick = () => {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "hangup" }));
+  cleanup("Call ended");
+};
+</script>
+</body>
+</html>

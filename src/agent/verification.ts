@@ -1,7 +1,7 @@
 // Identity verification. Enforced in code: the only place session.verifiedHolderId is set.
 import type { InsuranceRepository, IsoDate, Policyholder } from "../domain/types.js";
 import { normalizePhone } from "../data/repository.js";
-import { MONTH_NAMES, expandYear, sensitiveValuesFromRecords } from "../privacy/redact.js";
+import { MONTH_NAMES, expandYear, sensitiveValuesFromRecords, identityValues } from "../privacy/redact.js";
 import { addSensitiveValues } from "./transcript.js";
 import { MAX_VERIFICATION_ATTEMPTS, type CallSession } from "./session.js";
 
@@ -121,8 +121,12 @@ export function verifyCaller(
   session: CallSession,
   input: VerificationInput,
 ): VerificationResult {
-  // Scrub whatever the caller said, even on failure.
-  addSensitiveValues(session, [input.dateOfBirth, input.policyNumber ?? ""]);
+  // Scrub whatever the caller said, even on failure (and retroactively in transcript and trace).
+  addSensitiveValues(session, [
+    input.dateOfBirth,
+    input.policyNumber ?? "",
+    ...identityValues({ fullName: input.fullName, phone: input.phone, zip: input.zip }),
+  ]);
 
   // shortcut: lockout counts per call only, upgrade to a per caller-ID/holder counter across calls in Phase 3.
   const locked = () => session.failedVerificationAttempts >= MAX_VERIFICATION_ATTEMPTS;

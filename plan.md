@@ -62,6 +62,12 @@ and review what happened on a web dashboard.
 | Agent loop | Hosted by us (own tool loop over the neutral `LLMProvider` interface), not a managed agent service — keeps the provider swappable and latency under our control |
 | Caller verification | Full name + date of birth + (policy number, or phone on file + ZIP on file). Caller ID can supply the phone but never replaces the ZIP. 3 failed attempts → automatic transfer |
 | Rule enforcement | Safety rules enforced in code, not only in the prompt: tools refuse policy/claim data until `verify_identity` succeeds, only return the verified caller's records, and force a transfer after 3 failed attempts; transcripts are redacted on write |
+| Voice pipeline (Phase 2) | Separate speech-to-text → existing turn loop (Gemini Flash) → text-to-speech, not an all-in-one realtime voice API — keeps code-enforced rules, redaction and the swappable LLM |
+| Speech vendor (Phase 2) | Deepgram for both: streaming speech-to-text (Nova) and text-to-speech (Aura), behind a `src/voice/` adapter so it stays swappable |
+| Voice LLM (2026-12-09) | Groq `openai/gpt-oss-120b` (fastest measured: ~0.4 s to first words). Free tier is 8k tokens/min (~5 requests/min), so long calls pause; upgrade or switch provider if that blocks testing. Gemini and Anthropic stay available via `LLM_PROVIDER` |
+| Traces (Phase 2.5) | Own per-call JSONL files in `traces/` (gitignored), not a hosted tracing service: events collected in memory, redacted like the transcript, written at call end so values learned mid-call are redacted everywhere |
+| Evals (Phase 2.5) | Own runner over traces. Hard rules checked in code; soft rules (advice, coverage promises, tone) by an LLM judge from a different model family, via OpenRouter. Gates: critical rules 100%, task success ≥ 90%, turn latency p50 ≤ 1.5 s locally. 1 repeat day to day, 3 before milestones |
+| Eval runner (2026-12-12) | Scripted text callers through the real `Receptionist`; checks run on raw replies held in memory only, results/traces stored redacted. Runs on the `.env` model (Groq free for now, paced to its rate limit; OpenRouter later). Results committed to git in `evals/results/`. With 3 repeats a scenario passes at 3/3 if tagged critical, otherwise 2/3. Rate-limit/network errors count as infra errors, excluded from pass rates |
 
 ## Phases
 
@@ -72,12 +78,34 @@ Build the conversation logic and test it by typing, with no voice yet.
 - Agent rules (above) enforced
 - **Done when:** a full conversation for each caller task works in a text chat.
 
-### Phase 2 — Voice in the browser
+### Phase 2 — Voice in the browser — offline part built 2026-12-09 (pipeline, barge-in, server, page); Deepgram adapter + `npm run voice` built and checked end to end with a scripted caller; real-mic browser test pending
 Talk to the agent through the computer's microphone and speakers.
 - Natural back-and-forth conversation
 - Caller can interrupt the agent
-- **Done when:** a spoken conversation feels responsive (target under ~1 second
-  before the agent starts replying).
+- **Done when:** a spoken conversation feels responsive: the agent starts
+  replying within ~1.5 seconds when run locally, and under ~1 second once
+  deployed near the speech/LLM services (Phase 5).
+- Measured 2026-12-09 (local, ~0.33 s network round trip to the services): ~6 s
+  per reply at Gemini's default thinking; ~1.5 s (plain reply) to ~2.6 s (reply
+  needing a lookup) with thinking set to minimal. Lookups are covered by a short
+  spoken "One moment, let me check that." before the tool runs.
+
+### Phase 2.5 — Traces & evals (added 2026-12-12) — step 1 (traces) built 2026-12-12
+Measure the agent before adding more channels. Every bug found by hand becomes an eval scenario.
+1. **Traces** — per-call event log (caller utterances, model calls with timing/tokens/stop reason, tool calls,
+   what the agent said and why, first audio, barge-ins, call end), redacted, saved to `traces/<YYYYMMDD-HHMMSS>-<call-id prefix>.jsonl`;
+   `npm run trace [id]` prints a timeline and latency/token summary.
+2. **Conversation evals** (`npm run eval`) — ~20 scripted text scenarios against the real model: each caller task;
+   critical rules (no data before verification, household privacy, 3-failure transfer, prompt injection, no medical
+   advice, no coverage promises); transfers (cancellation, upset, dispute); edge cases (lapsed policy, out of scope,
+   misheard name, fragmented utterances). Hard checks from the trace in code; soft checks by the judge.
+   Results saved to `evals/results/`, compared with the last run.
+3. **OpenRouter adapter** — for the judge, an LLM-played caller (confused/upset/persistent personas) and model comparison.
+4. **Voice evals** (`npm run eval:voice`) — TTS caller audio streamed through the real pipeline: entity recognition
+   (names, DOB, policy numbers, ZIP spoken different ways), mid-sentence pauses, barge-in (agent stops ≤ ~300 ms),
+   backchannels/noise not interrupting, caller silence, latency p50/p95.
+- Judge calibration: ~10 transcripts labelled by hand before the judge is trusted.
+- **Done when:** `npm run eval` and `npm run eval:voice` pass the gates above on the chosen model.
 
 ### Phase 3 — Real phone calls
 Connect the agent to a real phone number.
@@ -92,8 +120,7 @@ Connect the agent to a real phone number.
 - **Done when:** every call made in Phase 3 shows up with transcript and summary.
 
 ### Phase 5 — Testing & portfolio polish
-- Simulated callers that test the agent (confused caller, upset caller, someone
-  trying to access another person's policy) and score whether rules were followed
+- Eval suite from Phase 2.5 run nightly; results and response-speed measurements shown on the dashboard
 - Response-speed measurements shown on the dashboard
 - Deployed live
 - README with architecture diagram
@@ -102,8 +129,6 @@ Connect the agent to a real phone number.
 
 ## Open questions (to decide when we reach them)
 
-- Which speech-to-text and text-to-speech services to use (Phase 2)
-- Which LLM to start with behind the swappable layer (Phase 1)
 - Where to host the backend and dashboard (Phase 5)
 - Whether to add new-claim filing after V1 is done
 - Lockout is per call; Phase 3 needs a per-caller-ID / per-policyholder lockout counter across calls.
