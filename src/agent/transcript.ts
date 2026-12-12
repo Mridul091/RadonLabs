@@ -1,5 +1,5 @@
 // The ONLY way text should enter a session transcript or a log line.
-import type { CallSession, TranscriptEntry } from "./session.js";
+import type { CallSession, TraceEvent, TraceEventType, TranscriptEntry } from "./session.js";
 import { redact } from "../privacy/redact.js";
 
 export function recordTurn(
@@ -25,6 +25,28 @@ export function addSensitiveValues(session: CallSession, values: Iterable<string
   if (session.sensitiveValues.size === before) return;
   for (const entry of session.transcript) {
     entry.text = redact(entry.text, session.sensitiveValues);
+  }
+  for (const event of session.events) event.data = redactData(session, event.data);
+}
+
+/** The ONLY way to add a trace event: data is redacted on the way in and re-redacted as values are learned. */
+export function recordEvent(session: CallSession, type: TraceEventType, data: Record<string, unknown> = {}): TraceEvent {
+  if (type === "caller_utterance") session.traceTurn = (session.traceTurn ?? 0) + 1;
+  const event: TraceEvent = {
+    ms: Date.now() - Date.parse(session.startedAt),
+    turn: session.traceTurn ?? 0,
+    type,
+    data: redactData(session, data),
+  };
+  session.events.push(event);
+  return event;
+}
+
+function redactData(session: CallSession, data: Record<string, unknown>): Record<string, unknown> {
+  try {
+    return sanitize(session, data, [], 0) as Record<string, unknown>;
+  } catch {
+    return { error: "[unserializable]" };
   }
 }
 

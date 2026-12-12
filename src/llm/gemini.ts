@@ -1,4 +1,4 @@
-import { ApiError, FunctionCallingConfigMode, GoogleGenAI, type Content, type FinishReason, type Part } from "@google/genai";
+import { ApiError, FunctionCallingConfigMode, GoogleGenAI, ThinkingLevel, type Content, type FinishReason, type Part } from "@google/genai";
 import {
   LLMError,
   type ChatMessage,
@@ -46,6 +46,9 @@ export class GeminiProvider implements LLMProvider {
         contents: toGeminiContents(request.messages, this.providerTag),
         config: {
           maxOutputTokens: 4096,
+          // Default thinking cost ~6 s per voice reply vs ~1.5-2.6 s at minimal (measured 2026-12-09); safety rules live in code, not model judgement.
+          // shortcut: thinkingLevel is Gemini 3+ only; switch to thinkingBudget if an older model is configured.
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           abortSignal: options?.signal,
           ...(request.system.trim() ? { systemInstruction: request.system } : {}),
           ...(request.tools.length > 0

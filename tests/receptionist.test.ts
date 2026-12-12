@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Receptionist } from "../src/agent/receptionist.js";
 import { createSession } from "../src/agent/session.js";
 import { InMemoryRepository } from "../src/data/repository.js";
-import { LLMError, ScriptedProvider, type ScriptStep } from "../src/llm/index.js";
+import { LLMError, ScriptedProvider, type LLMProvider, type ScriptStep } from "../src/llm/index.js";
 
 const verifyCall = {
   id: "c1",
@@ -29,7 +29,7 @@ describe("Receptionist conversations", () => {
     ]);
     expect(await bot.start(session)).toBe("Thanks for calling. How can I help?");
     const reply = await bot.respond(session, "Hi, I'm Maria Gonzalez, born March 17, 1984. What's my deductible? Policy HL-H-100234");
-    expect(reply).toBe("Your deductible is one thousand dollars.");
+    expect(reply).toBe("One moment, let me check that. Your deductible is one thousand dollars.");
     expect(session.verifiedHolderId).toBe("PH-0001");
     const batches = session.history.filter((m) => m.role === "tool_results");
     expect(batches).toHaveLength(2);
@@ -96,7 +96,7 @@ describe("Receptionist conversations", () => {
     ]);
     await bot.start(session);
     const reply = await bot.respond(session, "my dob is 1999-01-01");
-    expect(reply).toBe("Connecting you now.");
+    expect(reply).toBe("One moment, let me check that. Connecting you now.");
     expect(provider.requests.at(-1)!.tools).toEqual([]);
     expect(session.ended).toBe(true);
     expect(session.history.at(-1)).toMatchObject({ role: "assistant", text: "Connecting you now." });
@@ -260,4 +260,100 @@ describe("Receptionist conversations", () => {
     expect(await bot.respond(session, "angry")).toMatch(/connecting you with a member of our team/);
     expect(session.history.at(-1)!.role).toBe("assistant");
   });
+
+  it("says the lookup line once per turn, and not when the model already spoke", async () => {
+    const { bot, session } = setup([
+      { text: "Hello" },
+      { toolCalls: [{ id: "f1", name: "search_faq", input: { query: "hours" } }] },
+      { toolCalls: [{ id: "f2", name: "search_faq", input: { query: "weekend" } }] },
+      { text: "We're open nine to five." },
+      { text: "Sure, checking.", toolCalls: [{ id: "f3", name: "search_faq", input: { query: "grace" } }] },
+      { text: "Thirty days." },
+    ]);
+    await bot.start(session);
+    const streamed: string[] = [];
+    expect(await bot.respond(session, "hours?", { onTextDelta: (d) => streamed.push(d) })).toBe(
+      "One moment, let me check that. We're open nine to five.",
+    );
+    expect(streamed.join("")).toContain("One moment, let me check that.\n");
+    expect(await bot.respond(session, "grace period?")).toBe("Sure, checking. Thirty days.");
+  });
+
+  it("does not ask for a second goodbye when the model said one with end_call", async () => {
+    const { bot, session, provider } = setup([
+      { text: "Hello" },
+      { text: "Have a great day. Goodbye.", toolCalls: [{ id: "e", name: "end_call", input: { resolved: true } }] },
+    ]);
+    await bot.start(session);
+    expect(await bot.respond(session, "that's all")).toBe("Have a great day. Goodbye.");
+    expect(provider.requests).toHaveLength(2);
+  });
+
+  it("verify lockout with model text still gets the hand-off line", async () => {
+    const bad = (id: string) => ({ id, name: "verify_identity", input: { full_name: "Nobody Real", date_of_birth: "1999-01-01", policy_number: "HL-H-000000", phone: null, zip_code: null } });
+    const { bot, session } = setup([
+      { text: "Hello" },
+      { toolCalls: [bad("v1")] },
+      { toolCalls: [bad("v2")] },
+      { text: "Let me check that for you.", toolCalls: [bad("v3")] },
+      { text: "" },
+    ]);
+    await bot.start(session);
+    const reply = await bot.respond(session, "try again");
+    expect(session).toMatchObject({ ended: true, transferReason: "failed_verification" });
+    expect(reply).toMatch(/connecting you with a member of our team/);
+  });
 });
+
+describe("model call time limit", () => {
+  /** Greets, then every later call stalls; streams late text after `lateMs` and ignores the abort signal. */
+  function stallingBot(lateMs?: number) {
+    let n = 0;
+    const signals: AbortSignal[] = [];
+    const provider: LLMProvider = {
+      name: "stall",
+      async complete(_req, opts) {
+        if (n++ === 0) return { text: "Hello", toolCalls: [], stopReason: "end_turn", latencyMs: 0 };
+        if (opts?.signal) signals.push(opts.signal);
+        if (lateMs !== undefined) setTimeout(() => opts?.onTextDelta?.("LATE TEXT"), lateMs);
+        return new Promise(() => {}); // never settles
+      },
+    };
+    const bot = new Receptionist({ provider, repo: new InMemoryRepository(), companyName: "Harborline Insurance", modelTimeoutMs: 30 });
+    return { bot, session: createSession(), signals };
+  }
+
+  it("first stall gets the retry line, a second in a row transfers", async () => {
+    const { bot, session, signals } = stallingBot();
+    await bot.start(session);
+    expect(await bot.respond(session, "hours?")).toMatch(/could you say it again/);
+    expect(signals[0]!.aborted).toBe(true); // the stalled request was cancelled
+    expect(session.ended).toBe(false);
+    expect(await bot.respond(session, "hours?")).toMatch(/technical trouble/);
+    expect(session).toMatchObject({ ended: true, outcome: "transferred" });
+  });
+
+  it("text that arrives after the time limit is never streamed", async () => {
+    const { bot, session } = stallingBot(60);
+    await bot.start(session);
+    const streamed: string[] = [];
+    await bot.respond(session, "hi", { onTextDelta: (d) => streamed.push(d) });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(streamed.join("")).not.toContain("LATE TEXT");
+    expect(streamed.join("")).toMatch(/could you say it again/);
+  });
+
+  it("a caller barge-in is still an abort, not a timeout", async () => {
+    const { bot, session } = stallingBot();
+    await bot.start(session);
+    const ac = new AbortController();
+    const provider = (bot as unknown as { deps: { provider: LLMProvider } }).deps.provider;
+    provider.complete = (_req, opts) =>
+      new Promise((_res, rej) => opts?.signal?.addEventListener("abort", () => rej(new LLMError("aborted", "aborted"))));
+    const p = bot.respond(session, "wait", { signal: ac.signal });
+    ac.abort();
+    expect(await p).toBe("");
+    expect(session.providerFailureStreak ?? 0).toBe(0);
+  });
+});
+

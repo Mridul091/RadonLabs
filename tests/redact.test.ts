@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { redact, sensitiveValuesFromRecords } from "../src/privacy/redact.js";
+import { identityValues, redact, sensitiveValuesFromRecords } from "../src/privacy/redact.js";
 import { addSensitiveValues, recordTurn, redactForLog } from "../src/agent/transcript.js";
 import { createSession } from "../src/agent/session.js";
 import type { Claim, Policy, Policyholder } from "../src/domain/types.js";
@@ -323,3 +323,20 @@ describe("transcript retroactive redaction and log walking", () => {
     expect(redactForLog(s, 5n)).toBe('"5"');
   });
 });
+
+describe("identityValues (name, phone, ZIP)", () => {
+  const vals = identityValues({ fullName: "Maria Gonzalez", phone: "+15555550101", zip: "02116" });
+  it("covers the forms speech-to-text produces", () => {
+    for (const text of [
+      "I'm Maria Gonzalez", "maria here", "GONZALEZ", "call 555-555-0101", "(555) 555-0101", "5555550101",
+      "+1 555-555-0101", "555.555.0101", "zip 02116", "zip 0 2 1 1 6",
+    ]) {
+      const out = redact(text, vals);
+      expect(out, text).not.toMatch(/Maria|Gonzalez|555|0101|02116|0 2 1 1 6/i);
+    }
+  });
+  it("skips short name parts (keeps the full name) and junk", () => {
+    expect(identityValues({ fullName: "Al Li", phone: "12", zip: "abc" })).toEqual(["Al Li"]);
+  });
+});
+

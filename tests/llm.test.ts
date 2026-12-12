@@ -1,7 +1,8 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { describe, expect, it } from "vitest";
+import Groq from "groq-sdk";
 import { ApiError, type GoogleGenAI } from "@google/genai";
-import { AnthropicProvider, GeminiProvider, LLMError, ScriptedProvider, createProvider } from "../src/llm/index.js";
+import { AnthropicProvider, GeminiProvider, GroqProvider, LLMError, ScriptedProvider, createProvider } from "../src/llm/index.js";
 import type { LLMRequest } from "../src/llm/index.js";
 import { toolSpecs } from "../src/agent/tools.js";
 
@@ -352,7 +353,8 @@ describe("GeminiProvider", () => {
     expect(config.maxOutputTokens).toBe(4096);
     expect(config.abortSignal).toBe(ac.signal);
     expect(config.toolConfig).toEqual({ functionCallingConfig: { mode: "AUTO" } });
-    for (const k of ["temperature", "thinkingConfig"]) expect(config).not.toHaveProperty(k);
+    expect(config).not.toHaveProperty("temperature");
+    expect(config.thinkingConfig).toEqual({ thinkingLevel: "MINIMAL" }); // voice latency: see gemini.ts
     const decls = config.tools[0].functionDeclarations;
     expect(decls.map((d: any) => d.name)).toEqual(toolSpecs.map((t) => t.name));
     expect(decls[0].parametersJsonSchema.additionalProperties).toBe(false);
@@ -467,6 +469,198 @@ describe("GeminiProvider", () => {
       expect(() => new GeminiProvider({ model: "g" })).toThrowError(expect.objectContaining({ kind: "auth" }));
     } finally {
       if (saved !== undefined) process.env.GEMINI_API_KEY = saved;
+    }
+  });
+});
+
+function groqClient(chunks: unknown[], err?: unknown) {
+  const captured: { params?: any; opts?: any } = {};
+  const client = {
+    chat: {
+      completions: {
+        async create(params: unknown, opts: unknown) {
+          captured.params = params;
+          captured.opts = opts;
+          if (err) throw err;
+          return (async function* () { yield* chunks; })();
+        },
+      },
+    },
+  } as unknown as Groq;
+  return { client, captured };
+}
+const gchunk = (delta: object, finish: string | null = null, extra: object = {}) => ({ choices: [{ index: 0, delta, finish_reason: finish }], ...extra });
+const grq = (client: Groq) => new GroqProvider({ model: "m", client });
+const groqReq: LLMRequest = { system: "SYS", tools: [], messages: [{ role: "user", content: "hi" }] };
+
+describe("GroqProvider", () => {
+  it("translates request: system, tools, assistant tool_calls, tool_results", async () => {
+    const { client, captured } = groqClient([gchunk({ content: "ok" }, "stop")]);
+    const ac = new AbortController();
+    await grq(client).complete(
+      {
+        system: "SYS",
+        tools: toolSpecs,
+        messages: [
+          { role: "user", content: "hello" },
+          { role: "assistant", text: "", toolCalls: [{ id: "c1", name: "lookup", input: { q: 1 } }] },
+          { role: "tool_results", results: [{ toolCallId: "c1", content: "r1" }, { toolCallId: "c2", content: "boom", isError: true }] },
+          { role: "assistant", text: "done", toolCalls: [] },
+        ],
+      },
+      { signal: ac.signal },
+    );
+    const p = captured.params;
+    expect(p).toMatchObject({ model: "m", stream: true, max_completion_tokens: 4096, reasoning_effort: "low", reasoning_format: "parsed", tool_choice: "auto" });
+    expect(p.tools[0]).toEqual({ type: "function", function: { name: toolSpecs[0]!.name, description: toolSpecs[0]!.description, parameters: toolSpecs[0]!.inputSchema } });
+    expect(p.messages).toEqual([
+      { role: "system", content: "SYS" },
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "lookup", arguments: '{"q":1}' } }] },
+      { role: "tool", tool_call_id: "c1", content: "r1" },
+      { role: "tool", tool_call_id: "c2", content: "Error: boom" },
+      { role: "assistant", content: "done" },
+    ]);
+    expect(captured.opts.signal).toBe(ac.signal);
+  });
+
+  it("omits tools and tool_choice when there are none", async () => {
+    const { client, captured } = groqClient([gchunk({ content: "ok" }, "stop")]);
+    await grq(client).complete(groqReq);
+    expect(captured.params.tools).toBeUndefined();
+    expect(captured.params.tool_choice).toBeUndefined();
+  });
+
+  it("keeps only the first reply when the model reasons again and keeps going", async () => {
+    const { client } = groqClient([
+      gchunk({ reasoning: "Need clarification." }),
+      gchunk({ content: "Which policy, health or vehicle?" }),
+      gchunk({ reasoning: "Now wait for info." }),
+      gchunk({ content: "Sure thing. May I have your name?" }),
+      gchunk({ tool_calls: [{ index: 0, id: "t", function: { name: "transfer_to_human", arguments: "{}" } }] }, "tool_calls"),
+    ]);
+    const deltas: string[] = [];
+    const r = await grq(client).complete(groqReq, { onTextDelta: (d) => deltas.push(d) });
+    expect(r.text).toBe("Which policy, health or vehicle?");
+    expect(deltas.join("")).toBe(r.text);
+    expect(r.toolCalls).toEqual([]);
+    expect(r.stopReason).toBe("end_turn");
+  });
+
+  it("keeps a tool call that follows reasoning, and a reply line followed directly by a tool call", async () => {
+    const { client } = groqClient([
+      gchunk({ reasoning: "Look it up." }),
+      gchunk({ content: "Let me check." }),
+      gchunk({ tool_calls: [{ index: 0, id: "f", function: { name: "search_faq", arguments: '{"query":"hours"}' } }] }, "tool_calls"),
+    ]);
+    const r = await grq(client).complete(groqReq);
+    expect(r.text).toBe("Let me check.");
+    expect(r.toolCalls).toEqual([{ id: "f", name: "search_faq", input: { query: "hours" } }]);
+    expect(r.stopReason).toBe("tool_use");
+  });
+
+  it("streams text deltas in order and never emits reasoning", async () => {
+    const { client } = groqClient([
+      gchunk({ reasoning: "secret thoughts" }),
+      gchunk({ content: "Hel" }),
+      gchunk({ content: "lo" }),
+      gchunk({}, "stop", { x_groq: { usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13, prompt_tokens_details: { cached_tokens: 4 } } } }),
+    ]);
+    const deltas: string[] = [];
+    const r = await grq(client).complete(groqReq, { onTextDelta: (d) => deltas.push(d) });
+    expect(deltas).toEqual(["Hel", "lo"]);
+    expect(r.text).toBe("Hello");
+    expect(JSON.stringify(r)).not.toContain("secret");
+    expect(r.stopReason).toBe("end_turn");
+    expect(r.usage).toEqual({ inputTokens: 6, outputTokens: 3, cacheReadTokens: 4 });
+    expect(r.firstTokenMs).toBeDefined();
+  });
+
+  it("reassembles parallel tool call fragments by index", async () => {
+    const { client } = groqClient([
+      gchunk({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "one", arguments: "" } }] }),
+      gchunk({ tool_calls: [{ index: 1, id: "b", type: "function", function: { name: "two", arguments: '{"y"' } }] }),
+      gchunk({ tool_calls: [{ index: 0, function: { arguments: '{"x":' } }] }),
+      gchunk({ tool_calls: [{ index: 0, function: { arguments: "1}" } }, { index: 1, function: { arguments: ":2}" } }] }),
+      gchunk({}, "tool_calls"),
+    ]);
+    const r = await grq(client).complete(groqReq);
+    expect(r.toolCalls).toEqual([
+      { id: "a", name: "one", input: { x: 1 } },
+      { id: "b", name: "two", input: { y: 2 } },
+    ]);
+    expect(r.stopReason).toBe("tool_use");
+  });
+
+  it("passes invalid tool-call JSON through as the raw string and fills a missing id", async () => {
+    const { client } = groqClient([gchunk({ tool_calls: [{ index: 0, function: { name: "one", arguments: "{bad" } }] }, "tool_calls")]);
+    const r = await grq(client).complete(groqReq);
+    expect(r.toolCalls).toEqual([{ id: "groq_call_1", name: "one", input: "{bad" }]);
+  });
+
+  it("maps finish reasons", async () => {
+    for (const [finish, want] of [["stop", "end_turn"], ["length", "max_tokens"], ["content_filter", "refusal"], ["weird", "other"]] as const) {
+      const { client } = groqClient([gchunk({ content: "x" }, finish)]);
+      expect((await grq(client).complete(groqReq)).stopReason).toBe(want);
+    }
+  });
+
+  it("maps errors to LLMError kinds", async () => {
+    const api = (status: number) => Groq.APIError.generate(status, { error: { message: "nope" } }, "nope", new Headers());
+    for (const [err, kind] of [
+      [api(401), "auth"],
+      [api(403), "auth"],
+      [api(429), "rate_limit"],
+      [api(503), "overloaded"],
+      [api(500), "overloaded"],
+      [api(400), "bad_request"],
+      [api(404), "bad_request"],
+      [new Groq.APIConnectionError({ message: "down" }), "network"],
+      [new Error("boom"), "unknown"],
+    ] as const) {
+      const { client } = groqClient([], err);
+      await expect(grq(client).complete(groqReq)).rejects.toSatisfy((e) => e instanceof LLMError && e.kind === kind);
+    }
+    const ac = new AbortController();
+    ac.abort();
+    const { client } = groqClient([], new Error("x"));
+    await expect(grq(client).complete(groqReq, { signal: ac.signal })).rejects.toSatisfy((e) => e instanceof LLMError && e.kind === "aborted");
+  });
+
+  it("abort mid-stream rejects as aborted instead of returning a short reply", async () => {
+    const ac = new AbortController();
+    const client = { chat: { completions: { async create() {
+      return (async function* () {
+        yield gchunk({ content: "Hello " });
+        ac.abort(); // groq-sdk then ends the iterator quietly
+      })();
+    } } } } as unknown as Groq;
+    await expect(grq(client).complete(groqReq, { signal: ac.signal })).rejects.toSatisfy((e) => e instanceof LLMError && e.kind === "aborted");
+  });
+
+  it("abort during a slow request (e.g. 429 retry sleep) rejects immediately", async () => {
+    const ac = new AbortController();
+    const client = { chat: { completions: { create: () => new Promise(() => {}) } } } as unknown as Groq;
+    const p = grq(client).complete(groqReq, { signal: ac.signal });
+    ac.abort();
+    await expect(p).rejects.toSatisfy((e) => e instanceof LLMError && e.kind === "aborted");
+  });
+
+  it("finish_reason length wins over tool calls so truncated calls never run", async () => {
+    const { client } = groqClient([
+      gchunk({ tool_calls: [{ index: 0, id: "t1", function: { name: "end_call", arguments: '{"resolved":true}' } }] }, "length"),
+    ]);
+    expect((await grq(client).complete(groqReq)).stopReason).toBe("max_tokens");
+  });
+
+  it("requires an API key", () => {
+    const saved = process.env.GROQ_API_KEY;
+    delete process.env.GROQ_API_KEY;
+    try {
+      expect(() => new GroqProvider({ model: "m" })).toThrow(/GROQ_API_KEY/);
+      expect(() => new GroqProvider({ model: "m" })).toThrowError(expect.objectContaining({ kind: "auth" }));
+    } finally {
+      if (saved !== undefined) process.env.GROQ_API_KEY = saved;
     }
   });
 });

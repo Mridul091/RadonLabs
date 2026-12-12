@@ -284,6 +284,34 @@ function distinctiveWords(text: string): string[] {
 }
 
 /** Collect values from a verified caller's records that must be scrubbed from stored text. */
+/**
+ * Exact values to scrub for a caller's name, phone and ZIP, in the forms speech-to-text produces.
+ * shortcut: name parts under 4 letters (e.g. "Al", "Li") aren't scrubbed (too many false hits); upgrade with NER if needed.
+ */
+export function identityValues(id: { fullName?: string; phone?: string; zip?: string }): string[] {
+  const out = new Set<string>();
+  const name = id.fullName?.trim();
+  if (name) {
+    out.add(name);
+    for (const part of name.split(/\s+/)) out.add(part);
+  }
+  const phone = id.phone?.trim();
+  if (phone) {
+    out.add(phone);
+    const ten = phone.replace(/\D/g, "").slice(-10);
+    if (ten.length === 10) {
+      const [a, b, c] = [ten.slice(0, 3), ten.slice(3, 6), ten.slice(6)];
+      for (const v of [ten, `1${ten}`, `+1${ten}`, `${a}-${b}-${c}`, `${a} ${b} ${c}`, `${a}.${b}.${c}`, `(${a}) ${b}-${c}`, `(${a})${b}-${c}`, `1-${a}-${b}-${c}`, `+1 ${a}-${b}-${c}`, `+1 (${a}) ${b}-${c}`]) out.add(v);
+    }
+  }
+  const zip = id.zip?.replace(/\D/g, "").slice(0, 5);
+  if (zip && zip.length === 5) {
+    out.add(zip);
+    out.add(zip.split("").join(" ")); // spoken digit by digit: "0 2 1 1 6"
+  }
+  return [...out].filter((v) => v.length >= 4);
+}
+
 export function sensitiveValuesFromRecords(records: {
   policyholder?: Policyholder;
   policies?: Policy[];
@@ -294,6 +322,8 @@ export function sensitiveValuesFromRecords(records: {
   if (policyholder) {
     for (const v of dobVariants(policyholder.dateOfBirth)) out.add(v);
     if (policyholder.email) out.add(policyholder.email);
+    const { firstName, lastName, phone, zip } = policyholder;
+    for (const v of identityValues({ fullName: `${firstName} ${lastName}`, phone, zip })) out.add(v);
   }
   for (const p of policies ?? []) out.add(p.policyNumber);
   for (const c of claims ?? []) {

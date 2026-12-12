@@ -16,9 +16,12 @@ Switch level with `/ponytail lite|ultra`; "stop ponytail" turns it off.
 
 - `npm test` — all tests (offline; uses the scripted provider)
 - `npm run typecheck`
+- `npm run trace [id]` — show the newest saved call trace (traces/), or the one whose file name contains `id`
 - `npm run chat` — text chat with the receptionist (needs `ant auth login` or `ANTHROPIC_API_KEY`); `LLM_PROVIDER=scripted npm run chat` runs offline
 - `LLM_PROVIDER=gemini npm run chat` — same, on Gemini (needs `GEMINI_API_KEY` in `.env`)
+- `LLM_PROVIDER=groq npm run chat` — same, on Groq gpt-oss-120b (needs `GROQ_API_KEY`)
 - `CALLER_PHONE=+15555550101 npm run chat` simulates caller ID
+- `npm run voice` — browser voice call at http://localhost:3000 (needs `DEEPGRAM_API_KEY` + LLM credentials in `.env`; use headphones)
 
 - After adding a package, if vitest fails with "Cannot find native binding" (npm drops rolldown's platform package from the lockfile): `rm -rf node_modules package-lock.json && npm install`
 
